@@ -1280,7 +1280,9 @@ bool classify_payload(const std::string &encoded,
   if (encoded == "ib_buffer_pool" || encoded == "mysqld-auto.cnf" ||
       filename.ends_with(".pid") || filename.ends_with(".err") ||
       tls_or_private_file(relative) ||
-      has_prefix_component(relative, "#innodb_temp")) {
+      has_prefix_component(relative, "#innodb_temp") ||
+      (has_prefix_component(relative, "#innodb_redo") &&
+       filename.ends_with("_tmp"))) {
     *excluded = true;
     return true;
   }

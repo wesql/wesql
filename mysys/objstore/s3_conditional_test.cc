@@ -116,10 +116,12 @@ class ScriptedS3ObjectStore final : public objstore::S3ObjectStore {
     put_etag_ = std::move(etag);
   }
 
-  void put_failure(int http_status, bool retryable) {
+  void put_failure(int http_status, bool retryable,
+                   std::string message = "scripted request failure") {
     put_succeeds_ = false;
     put_http_status_ = http_status;
     put_retryable_ = retryable;
+    put_error_message_ = std::move(message);
   }
 
   void get_success(std::string body, std::string etag,
@@ -187,7 +189,8 @@ class ScriptedS3ObjectStore final : public objstore::S3ObjectStore {
       return Aws::S3::Model::PutObjectOutcome(std::move(result));
     }
     return Aws::S3::Model::PutObjectOutcome(make_error(
-        Aws::S3::S3Errors::UNKNOWN, put_http_status_, put_retryable_));
+        Aws::S3::S3Errors::UNKNOWN, put_http_status_, put_retryable_,
+        put_error_message_));
   }
 
   Aws::S3::Model::GetObjectOutcome do_get_object(
@@ -268,10 +271,12 @@ class ScriptedS3ObjectStore final : public objstore::S3ObjectStore {
     return Aws::S3::S3Client(credentials, nullptr, configuration);
   }
 
-  static Aws::S3::S3Error make_error(Aws::S3::S3Errors error_type,
-                                     int http_status, bool retryable) {
+  static Aws::S3::S3Error make_error(
+      Aws::S3::S3Errors error_type, int http_status, bool retryable,
+      std::string_view message = "scripted request failure") {
+    const Aws::String aws_message(message.data(), message.size());
     Aws::Client::AWSError<Aws::S3::S3Errors> base_error(
-        error_type, "ScriptedFailure", "scripted request failure", retryable);
+        error_type, "ScriptedFailure", aws_message.c_str(), retryable);
     Aws::S3::S3Error error(std::move(base_error));
     error.SetResponseCode(
         static_cast<Aws::Http::HttpResponseCode>(http_status));
@@ -281,6 +286,7 @@ class ScriptedS3ObjectStore final : public objstore::S3ObjectStore {
   bool put_succeeds_{true};
   int put_http_status_{200};
   bool put_retryable_{false};
+  std::string put_error_message_{"scripted request failure"};
   std::string put_etag_{"\"put-etag\""};
   int put_calls_{0};
   std::string last_put_body_;
@@ -413,6 +419,17 @@ void test_conditional_file_put() {
   expect(result.is_applied() && store.put_calls() == 2 &&
              store.last_put_body() == binary_body,
          "conditional file retry did not reopen the complete input");
+
+  store.put_failure(
+      400, false,
+      "Unable to parse ExceptionName: IncompleteBody Message: You did not "
+      "provide the number of bytes specified by the Content-Length HTTP "
+      "header.");
+  result = store.put_object_from_file_conditional(
+      "bucket", "snapshot/object", input.path().string(), condition);
+  expect(result.outcome() == objstore::ConditionalPutOutcome::TRANSPORT_UNKNOWN &&
+             store.put_calls() == 3,
+         "file PUT IncompleteBody was not treated as unknown transport");
 }
 
 void test_exact_get_results() {

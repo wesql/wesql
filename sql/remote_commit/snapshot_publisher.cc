@@ -78,15 +78,18 @@ bool stream_file_fingerprint(const fs::path &path, PayloadFingerprint *value,
   }
   bool ok = EVP_DigestInit_ex(context, EVP_sha256(), nullptr) == 1;
   std::array<char, 1024 * 1024> buffer{};
+  uintmax_t hashed = 0;
   while (ok && input) {
     input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
     const std::streamsize count = input.gcount();
     if (count > 0) {
+      hashed += static_cast<uintmax_t>(count);
       ok = EVP_DigestUpdate(context, buffer.data(),
                             static_cast<size_t>(count)) == 1;
     }
   }
   if (!input.eof()) ok = false;
+  if (ok && hashed != size_before) ok = false;
   std::array<unsigned char, 32> digest{};
   unsigned int digest_length = 0;
   if (ok) {
@@ -371,20 +374,24 @@ ObjectStoreSnapshotPayloadIo::create_only_from_file(
   const auto created = object_store_->put_object_from_file_conditional(
       bucket_, key, source.string(),
       objstore::ConditionalPutCondition::create_only());
+  const auto with_key = [&](std::string detail) {
+    if (detail.empty()) detail = "create-only payload PUT failed";
+    return std::move(detail) + ": " + std::string(key);
+  };
   switch (created.outcome()) {
     case objstore::ConditionalPutOutcome::APPLIED:
       return {SnapshotPayloadCreateOutcome::APPLIED, {}};
     case objstore::ConditionalPutOutcome::CONFLICT_409:
     case objstore::ConditionalPutOutcome::PRECONDITION_FAILED_412:
       return {SnapshotPayloadCreateOutcome::ALREADY_EXISTS,
-              status_detail(created.status())};
+              with_key(status_detail(created.status()))};
     case objstore::ConditionalPutOutcome::TRANSPORT_UNKNOWN:
       return {SnapshotPayloadCreateOutcome::TRANSPORT_UNKNOWN,
-              status_detail(created.status())};
+              with_key(status_detail(created.status()))};
     case objstore::ConditionalPutOutcome::PERMANENT_ERROR:
     case objstore::ConditionalPutOutcome::UNSUPPORTED:
       return {SnapshotPayloadCreateOutcome::PERMANENT_ERROR,
-              status_detail(created.status())};
+              with_key(status_detail(created.status()))};
   }
   return {SnapshotPayloadCreateOutcome::PERMANENT_ERROR,
           "unknown conditional payload PUT outcome"};

@@ -1081,12 +1081,36 @@ ConditionalPutResult S3ObjectStore::put_object_from_file_conditional(
     return ConditionalPutResult::permanent_error(
         Status(Errors::SE_IO_ERROR, EIO, "unable to open input object file"));
   }
+  input->clear();
+  input->seekg(0, std::ios_base::beg);
+  if (!*input) {
+    return ConditionalPutResult::permanent_error(
+        Status(Errors::SE_IO_ERROR, EIO, "unable to rewind input object file"));
+  }
   request.SetBody(input);
 
-  // A caller-controlled retry reopens the file and constructs a fresh request.
+  // One SDK invocation is one logical attempt. Callers reopen the file for
+  // another attempt. IncompleteBody means the stream delivered fewer bytes than
+  // Content-Length; treat it as unknown transport so the caller can reopen.
   Aws::S3::Model::PutObjectOutcome outcome = do_put_object(request);
   if (!outcome.IsSuccess()) {
-    return conditional_put_failure(outcome.GetError());
+    const Aws::S3::S3Error &err = outcome.GetError();
+    const Aws::String message = err.GetMessage();
+    if (message.find("IncompleteBody") != Aws::String::npos) {
+      long long stream_pos = -1;
+      input->clear();
+      const std::streampos position = input->tellg();
+      if (position != std::streampos(-1))
+        stream_pos = static_cast<long long>(position);
+      const std::string annotated =
+          std::string(message.data(), message.size()) +
+          " content-length=" + std::to_string(file_size) +
+          " stream_pos=" + std::to_string(stream_pos);
+      return ConditionalPutResult::transport_unknown(
+          Status(Errors::CLOUD_PROVIDER_ERROR_RETRY_LIMIT_EXCEEDED,
+                 aws_http_status(err), annotated));
+    }
+    return conditional_put_failure(err);
   }
   const auto &etag = outcome.GetResult().GetETag();
   return ConditionalPutResult::applied(std::string(etag.data(), etag.size()));
