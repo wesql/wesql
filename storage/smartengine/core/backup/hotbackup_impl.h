@@ -18,6 +18,7 @@
 #include "backup/hotbackup.h"
 #include "db/db.h"
 #include "logger/log_module.h"
+#include "util/file_util.h"
 #include "util/file_name.h"
 
 namespace smartengine
@@ -174,6 +175,49 @@ struct WalDirFileChecker
   uint64_t last_wal_file_num_;
 };
 
+// A backup snapshot normally protects immutable files with a hard link.  A
+// restored data directory can live on a filesystem that rejects link(2),
+// however, even though the source and destination are otherwise usable.  The
+// files passed by DataDirFileChecker/WalDirFileChecker are immutable at this
+// point, so a complete copy is a safe fallback when linking them fails.  The
+// current-file path is deliberately excluded by the caller because it may be
+// rewritten while the snapshot is being acquired.
+inline common::Status LinkFileWithCopyFallback(Env *env,
+                                               const std::string &source,
+                                               const std::string &destination,
+                                               const bool allow_copy,
+                                               common::Status *link_error = nullptr,
+                                               bool *used_copy = nullptr)
+{
+  common::Status link_status = env->LinkFile(source, destination);
+  if (link_error != nullptr) {
+    *link_error = link_status;
+  }
+  if (used_copy != nullptr) {
+    *used_copy = false;
+  }
+  if (link_status.ok() || !allow_copy) {
+    return link_status;
+  }
+
+  // A concurrent creator may have completed the link after our existence
+  // check.  Treat that case as success and avoid overwriting it with a copy.
+  if (env->FileExists(destination).ok()) {
+    return common::Status::OK();
+  }
+
+  uint64_t file_size = 0;
+  common::Status size_status = env->GetFileSize(source, &file_size);
+  if (!size_status.ok()) {
+    return size_status;
+  }
+  common::Status copy_status = CopyFile(env, source, destination, file_size, false);
+  if (copy_status.ok() && used_copy != nullptr) {
+    *used_copy = true;
+  }
+  return copy_status;
+}
+
 template <typename CurrentFileChecker, typename DataFileChecker, typename WalFileChecker>
 int BackupSnapshotImpl::link_files(db::DB *db,
                                    CurrentFileChecker *current_file_checker,
@@ -237,10 +281,35 @@ int BackupSnapshotImpl::link_dir_files(db::DB *db, const std::string &dir_path,
           } else {
             SE_LOG(WARN, "IO error when checking file", K(ret), K(file_path));
           }
-        } else if (FAILED(db->GetEnv()->LinkFile(file_path, link_file_path).code())) {
-          SE_LOG(WARN, "Failed to link file", K(ret), K(file_path), K(link_file_path));
         } else {
-          SE_LOG(INFO, "Success to link file", K(ret), K(file_path), K(link_file_path));
+          const bool allow_copy = type != util::kCurrentFile;
+          common::Status link_error;
+          bool used_copy = false;
+          common::Status link_status = LinkFileWithCopyFallback(db->GetEnv(),
+                                                                file_path,
+                                                                link_file_path,
+                                                                allow_copy,
+                                                                &link_error,
+                                                                &used_copy);
+          ret = link_status.code();
+          if (FAILED(ret)) {
+            SE_LOG(WARN,
+                   "Failed to link/copy file",
+                   K(ret),
+                   "status",
+                   link_status.ToString(),
+                   K(file_path),
+                   K(link_file_path));
+          } else if (used_copy) {
+            SE_LOG(WARN,
+                   "LinkFile failed; copied immutable backup file",
+                   "link_status",
+                   link_error.ToString(),
+                   K(file_path),
+                   K(link_file_path));
+          } else {
+            SE_LOG(INFO, "Success to link file", K(ret), K(file_path), K(link_file_path));
+          }
         }
       }
     }

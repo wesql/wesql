@@ -61,6 +61,58 @@ public:
   std::string backup_tmp_dir_path3_;
 };
 
+class LinkFailOnceEnv : public EnvWrapper
+{
+public:
+  explicit LinkFailOnceEnv(Env *base) : EnvWrapper(base) {}
+
+  common::Status LinkFile(const std::string &source,
+                          const std::string &destination) override
+  {
+    ++link_calls_;
+    if (fail_next_) {
+      fail_next_ = false;
+      return common::Status::IOError("injected link failure");
+    }
+    return target()->LinkFile(source, destination);
+  }
+
+  int link_calls() const { return link_calls_; }
+
+private:
+  bool fail_next_ = true;
+  int link_calls_ = 0;
+};
+
+TEST(HotbackupLinkFallbackTest, CopiesImmutableFileAfterLinkFailure)
+{
+  LinkFailOnceEnv env(Env::Default());
+  const std::string root = test::TmpDir() + "/hotbackup_link_fallback_test";
+  const std::string source = root + "/129.manifest";
+  const std::string destination = root + "/hotbackup_tmp/129.manifest";
+  test::remove_dir(root.c_str());
+  ASSERT_OK(env.CreateDirIfMissing(root + "/hotbackup_tmp"));
+  ASSERT_OK(CreateFile(&env, source, "manifest-record"));
+
+  ASSERT_OK(LinkFileWithCopyFallback(&env, source, destination, true));
+  ASSERT_EQ(1, env.link_calls());
+
+  uint64_t size = 0;
+  ASSERT_OK(env.GetFileSize(destination, &size));
+  ASSERT_EQ(static_cast<uint64_t>(15), size);
+  SequentialFile *raw_reader = nullptr;
+  ASSERT_OK(env.NewSequentialFile(destination, raw_reader, EnvOptions()));
+  std::unique_ptr<SequentialFile, memory::ptr_destruct_delete<SequentialFile>> reader(raw_reader);
+  char buffer[32] = {};
+  Slice contents;
+  ASSERT_OK(reader->Read(size, &contents, buffer));
+  ASSERT_EQ("manifest-record", contents.ToString());
+
+  ASSERT_OK(env.DeleteDir(root + "/hotbackup_tmp"));
+  ASSERT_OK(env.DeleteFile(source));
+  ASSERT_OK(env.DeleteDir(root));
+}
+
 struct RestFileChecker
 {
   RestFileChecker(const uint64_t last_sst_file_num) : last_sst_file_num_(last_sst_file_num) {}
