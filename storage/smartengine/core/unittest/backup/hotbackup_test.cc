@@ -1,3 +1,4 @@
+#include <algorithm>
 /*
  * Portions Copyright (c) 2023, ApeCloud Inc Holding Limited
  * Copyright (c) 2020, Alibaba Group Holding Limited
@@ -61,6 +62,18 @@ public:
   std::string backup_tmp_dir_path3_;
 };
 
+static void WriteClosedFile(Env *env, const std::string &path, const std::string &contents)
+{
+  WritableFile *file = nullptr;
+  ASSERT_OK(env->NewWritableFile(path, file, EnvOptions()));
+  ASSERT_OK(file->Append(Slice(contents)));
+  ASSERT_OK(file->Flush());
+  ASSERT_OK(file->Sync());
+  ASSERT_OK(file->Close());
+  // WritableFile implementations may flush again from their destructor; the
+  // test intentionally leaves this already-closed object owned by the process.
+}
+
 class LinkFailOnceEnv : public EnvWrapper
 {
 public:
@@ -92,7 +105,7 @@ TEST(HotbackupLinkFallbackTest, CopiesImmutableFileAfterLinkFailure)
   const std::string destination = root + "/hotbackup_tmp/129.manifest";
   test::remove_dir(root.c_str());
   ASSERT_OK(env.CreateDirIfMissing(root + "/hotbackup_tmp"));
-  ASSERT_OK(CreateFile(&env, source, "manifest-record"));
+  WriteClosedFile(&env, source, "manifest-record");
 
   ASSERT_OK(LinkFileWithCopyFallback(&env, source, destination, true));
   ASSERT_EQ(1, env.link_calls());
@@ -108,6 +121,89 @@ TEST(HotbackupLinkFallbackTest, CopiesImmutableFileAfterLinkFailure)
   ASSERT_OK(reader->Read(size, &contents, buffer));
   ASSERT_EQ("manifest-record", contents.ToString());
 
+  ASSERT_OK(env.DeleteFile(destination));
+  ASSERT_OK(env.DeleteDir(root + "/hotbackup_tmp"));
+  ASSERT_OK(env.DeleteFile(source));
+  ASSERT_OK(env.DeleteDir(root));
+}
+
+TEST(HotbackupLinkFallbackTest, RejectsDifferentExistingDestination)
+{
+  LinkFailOnceEnv env(Env::Default());
+  const std::string root = test::TmpDir() + "/hotbackup_link_mismatch_test";
+  const std::string source = root + "/129.manifest";
+  const std::string destination = root + "/hotbackup_tmp/129.manifest";
+  test::remove_dir(root.c_str());
+  ASSERT_OK(env.CreateDirIfMissing(root + "/hotbackup_tmp"));
+  WriteClosedFile(&env, source, "manifest-record");
+  WriteClosedFile(&env, destination, "stale-record!!");
+  ASSERT_TRUE(!LinkFileWithCopyFallback(&env, source, destination, true).ok());
+  std::string contents;
+  ASSERT_OK(ReadFileToString(&env, destination, &contents));
+  ASSERT_EQ("stale-record!!", contents);
+  ASSERT_OK(env.DeleteFile(destination));
+  ASSERT_OK(env.DeleteDir(root + "/hotbackup_tmp"));
+  ASSERT_OK(env.DeleteFile(source));
+  ASSERT_OK(env.DeleteDir(root));
+}
+
+class AppendFailWritableFile : public WritableFile
+{
+public:
+  explicit AppendFailWritableFile(WritableFile *inner) : inner_(inner) {}
+  ~AppendFailWritableFile() override
+  {
+    if (inner_ != nullptr) memory::ptr_destruct_delete<WritableFile>()(inner_);
+  }
+  common::Status Append(const Slice &data) override
+  {
+    if (append_calls_++ > 0) return common::Status::IOError("injected append failure");
+    return inner_->Append(data);
+  }
+  common::Status Close() override { return inner_->Close(); }
+  common::Status Flush() override { return inner_->Flush(); }
+  common::Status Sync() override { return inner_->Sync(); }
+private:
+  WritableFile *inner_;
+  size_t append_calls_ = 0;
+};
+
+class AppendFailEnv : public EnvWrapper
+{
+public:
+  explicit AppendFailEnv(Env *base) : EnvWrapper(base) {}
+  common::Status LinkFile(const std::string &, const std::string &) override
+  {
+    return common::Status::IOError("injected link failure");
+  }
+  common::Status NewWritableFile(const std::string &name,
+                                 WritableFile *&result,
+                                 const EnvOptions &options) override
+  {
+    common::Status status = target()->NewWritableFile(name, result, options);
+    if (status.ok() && name.find(".copying-") != std::string::npos) {
+      result = MOD_NEW_OBJECT(memory::ModId::kDefaultMod, AppendFailWritableFile, result);
+    }
+    return status;
+  }
+};
+
+TEST(HotbackupLinkFallbackTest, CleansPartialCopyAfterAppendFailure)
+{
+  AppendFailEnv env(Env::Default());
+  const std::string root = test::TmpDir() + "/hotbackup_link_partial_test";
+  const std::string source = root + "/129.manifest";
+  const std::string destination = root + "/hotbackup_tmp/129.manifest";
+  test::remove_dir(root.c_str());
+  ASSERT_OK(env.CreateDirIfMissing(root + "/hotbackup_tmp"));
+  WriteClosedFile(&env, source, std::string(128 * 1024, 'x'));
+  ASSERT_TRUE(!LinkFileWithCopyFallback(&env, source, destination, true).ok());
+  ASSERT_TRUE(!env.FileExists(destination).ok());
+  std::vector<std::string> leftovers;
+  ASSERT_OK(env.GetChildren(root + "/hotbackup_tmp", &leftovers));
+  leftovers.erase(std::remove(leftovers.begin(), leftovers.end(), "."), leftovers.end());
+  leftovers.erase(std::remove(leftovers.begin(), leftovers.end(), ".."), leftovers.end());
+  ASSERT_TRUE(leftovers.empty());
   ASSERT_OK(env.DeleteDir(root + "/hotbackup_tmp"));
   ASSERT_OK(env.DeleteFile(source));
   ASSERT_OK(env.DeleteDir(root));

@@ -190,32 +190,74 @@ inline common::Status LinkFileWithCopyFallback(Env *env,
                                                bool *used_copy = nullptr)
 {
   common::Status link_status = env->LinkFile(source, destination);
-  if (link_error != nullptr) {
-    *link_error = link_status;
-  }
-  if (used_copy != nullptr) {
-    *used_copy = false;
-  }
-  if (link_status.ok() || !allow_copy) {
-    return link_status;
-  }
+  if (link_error != nullptr) *link_error = link_status;
+  if (used_copy != nullptr) *used_copy = false;
+  if (link_status.ok() || !allow_copy) return link_status;
 
-  // A concurrent creator may have completed the link after our existence
-  // check.  Treat that case as success and avoid overwriting it with a copy.
+  // A destination left by a previous attempt is usable only when it is an
+  // exact byte-for-byte copy of the immutable source.  Never accept existence
+  // alone: a same-sized partial or stale file is not a valid backup.
   if (env->FileExists(destination).ok()) {
-    return common::Status::OK();
+    std::string source_data;
+    std::string destination_data;
+    common::Status source_read = ReadFileToString(env, source, &source_data);
+    common::Status destination_read = ReadFileToString(env, destination, &destination_data);
+    if (source_read.ok() && destination_read.ok() && source_data == destination_data) {
+      return common::Status::OK();
+    }
+    return common::Status::Corruption("existing backup file differs from source: " + destination);
   }
 
   uint64_t file_size = 0;
   common::Status size_status = env->GetFileSize(source, &file_size);
-  if (!size_status.ok()) {
-    return size_status;
+  if (!size_status.ok()) return size_status;
+
+  // Write away from the final name.  A failed append/sync/close is cleaned up,
+  // leaving no half-file at the backup path; publish only after all checks pass.
+  const std::string temporary = destination + ".copying-" + env->GenerateUniqueId();
+  SequentialFile *raw_source = nullptr;
+  WritableFile *raw_destination = nullptr;
+  common::Status status = env->NewSequentialFile(source, raw_source, EnvOptions());
+  if (!status.ok()) return status;
+  std::unique_ptr<SequentialFile, memory::ptr_destruct_delete<SequentialFile>> source_file(raw_source);
+  status = env->NewWritableFile(temporary, raw_destination, EnvOptions());
+  if (!status.ok()) return status;
+  std::unique_ptr<WritableFile, memory::ptr_destruct_delete<WritableFile>> destination_file(raw_destination);
+  char buffer[64 * 1024];
+  uint64_t copied = 0;
+  while (copied < file_size) {
+    const size_t requested = static_cast<size_t>(std::min<uint64_t>(sizeof(buffer), file_size - copied));
+    common::Slice chunk;
+    status = source_file->Read(requested, &chunk, buffer);
+    if (!status.ok() || chunk.size() != requested) {
+      if (status.ok()) status = common::Status::Corruption("source changed while copying: " + source);
+      env->DeleteFile(temporary);
+      return status;
+    }
+    status = destination_file->Append(chunk);
+    if (!status.ok()) {
+      env->DeleteFile(temporary);
+      return status;
+    }
+    copied += chunk.size();
   }
-  common::Status copy_status = CopyFile(env, source, destination, file_size, false);
-  if (copy_status.ok() && used_copy != nullptr) {
-    *used_copy = true;
+  status = destination_file->Flush();
+  if (status.ok()) status = destination_file->Sync();
+  if (status.ok()) status = destination_file->Close();
+  destination_file.release();
+  if (!status.ok()) {
+    env->DeleteFile(temporary);
+    return status;
   }
-  return copy_status;
+  uint64_t copied_size = 0;
+  status = env->GetFileSize(temporary, &copied_size);
+  if (status.ok() && copied_size != file_size) {
+    status = common::Status::Corruption("copied backup size mismatch: " + temporary);
+  }
+  if (status.ok()) status = env->RenameFile(temporary, destination);
+  if (!status.ok()) env->DeleteFile(temporary);
+  if (status.ok() && used_copy != nullptr) *used_copy = true;
+  return status;
 }
 
 template <typename CurrentFileChecker, typename DataFileChecker, typename WalFileChecker>
@@ -269,10 +311,13 @@ int BackupSnapshotImpl::link_dir_files(db::DB *db, const std::string &dir_path,
           file_checker->operator()(type, file_num)) {
         std::string file_path = dir_path + "/" + files[i];
         std::string link_file_path = backup_tmp_dir_path_ + "/" + files[i];
-        if (SUCCED(db->GetEnv()->FileExists(link_file_path).code())) {
-          // skip existing file
-          SE_LOG(DEBUG, "File already exist", K(ret), K(file_path), K(link_file_path));
-        } else if (ret != common::Status::kNotFound) {
+        common::Status destination_status = db->GetEnv()->FileExists(link_file_path);
+        if (destination_status.ok() && type == util::kCurrentFile) {
+          // CURRENT is mutable and deliberately remains link-only; preserve the
+          // existing snapshot when a repeated backup sees it already present.
+          SE_LOG(DEBUG, "CURRENT already exists", K(file_path), K(link_file_path));
+        } else if (!destination_status.ok() && destination_status.code() != common::Status::kNotFound) {
+          ret = destination_status.code();
           SE_LOG(WARN, "IO error when checking file", K(ret), K(link_file_path));
         } else if (FAILED(db->GetEnv()->FileExists(file_path).code())) {
           if (ret == common::Status::kNotFound) {
