@@ -194,10 +194,27 @@ inline common::Status LinkFileWithCopyFallback(Env *env,
   if (used_copy != nullptr) *used_copy = false;
   if (link_status.ok() || !allow_copy) return link_status;
 
+  // LinkFile() is issued after a separate FileExists() check.  A manifest or
+  // checkpoint can therefore disappear in that window while the snapshot
+  // lifecycle advances.  Do not turn that expected race into a hard backup
+  // failure; the later manifest/checkpoint validation decides whether the
+  // omitted file is required.  A destination that appeared concurrently is
+  // likewise already usable, even if the source was removed immediately
+  // after the link was published.
+  const common::Status source_after_link = env->FileExists(source);
+  const common::Status destination_after_link = env->FileExists(destination);
+  if (source_after_link.IsNotFound()) {
+    if (destination_after_link.ok() || destination_after_link.IsNotFound()) {
+      return common::Status::OK();
+    }
+    return destination_after_link;
+  }
+  if (!source_after_link.ok()) return source_after_link;
+
   // A destination left by a previous attempt is usable only when it is an
   // exact byte-for-byte copy of the immutable source.  Never accept existence
   // alone: a same-sized partial or stale file is not a valid backup.
-  if (env->FileExists(destination).ok()) {
+  if (destination_after_link.ok()) {
     std::string source_data;
     std::string destination_data;
     common::Status source_read = ReadFileToString(env, source, &source_data);
@@ -207,6 +224,7 @@ inline common::Status LinkFileWithCopyFallback(Env *env,
     }
     return common::Status::Corruption("existing backup file differs from source: " + destination);
   }
+  if (!destination_after_link.IsNotFound()) return destination_after_link;
 
   uint64_t file_size = 0;
   common::Status size_status = env->GetFileSize(source, &file_size);

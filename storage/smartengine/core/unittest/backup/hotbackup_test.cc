@@ -97,6 +97,29 @@ private:
   int link_calls_ = 0;
 };
 
+class RemoveSourceDuringLinkEnv : public EnvWrapper
+{
+public:
+  RemoveSourceDuringLinkEnv(Env *base, const std::string &source)
+      : EnvWrapper(base), source_(source) {}
+
+  common::Status LinkFile(const std::string &, const std::string &) override
+  {
+    if (!removed_) {
+      const common::Status remove_status = target()->DeleteFile(source_);
+      if (!remove_status.ok()) return remove_status;
+      removed_ = true;
+    }
+    return common::Status::IOError("injected source lifecycle race");
+  }
+
+  bool removed() const { return removed_; }
+
+private:
+  std::string source_;
+  bool removed_ = false;
+};
+
 TEST(HotbackupLinkFallbackTest, CopiesImmutableFileAfterLinkFailure)
 {
   LinkFailOnceEnv env(Env::Default());
@@ -124,6 +147,25 @@ TEST(HotbackupLinkFallbackTest, CopiesImmutableFileAfterLinkFailure)
   ASSERT_OK(env.DeleteFile(destination));
   ASSERT_OK(env.DeleteDir(root + "/hotbackup_tmp"));
   ASSERT_OK(env.DeleteFile(source));
+  ASSERT_OK(env.DeleteDir(root));
+}
+
+TEST(HotbackupLinkFallbackTest, SkipsSourceRemovedDuringLink)
+{
+  const std::string root = test::TmpDir() + "/hotbackup_link_source_race_test";
+  const std::string source = root + "/129.manifest";
+  const std::string destination = root + "/hotbackup_tmp/129.manifest";
+  test::remove_dir(root.c_str());
+  RemoveSourceDuringLinkEnv env(Env::Default(), source);
+  ASSERT_OK(env.CreateDirIfMissing(root + "/hotbackup_tmp"));
+  WriteClosedFile(&env, source, "manifest-record");
+
+  ASSERT_OK(LinkFileWithCopyFallback(&env, source, destination, true));
+  ASSERT_TRUE(env.removed());
+  ASSERT_TRUE(env.FileExists(source).IsNotFound());
+  ASSERT_TRUE(env.FileExists(destination).IsNotFound());
+
+  ASSERT_OK(env.DeleteDir(root + "/hotbackup_tmp"));
   ASSERT_OK(env.DeleteDir(root));
 }
 
