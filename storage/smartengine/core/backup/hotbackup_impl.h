@@ -189,6 +189,10 @@ inline common::Status LinkFileWithCopyFallback(Env *env,
                                                common::Status *link_error = nullptr,
                                                bool *used_copy = nullptr)
 {
+  const common::Status destination_before_link = env->FileExists(destination);
+  if (!destination_before_link.ok() && !destination_before_link.IsNotFound()) {
+    return destination_before_link;
+  }
   common::Status link_status = env->LinkFile(source, destination);
   if (link_error != nullptr) *link_error = link_status;
   if (used_copy != nullptr) *used_copy = false;
@@ -204,10 +208,15 @@ inline common::Status LinkFileWithCopyFallback(Env *env,
   const common::Status source_after_link = env->FileExists(source);
   const common::Status destination_after_link = env->FileExists(destination);
   if (source_after_link.IsNotFound()) {
-    if (destination_after_link.ok() || destination_after_link.IsNotFound()) {
+    if (destination_before_link.IsNotFound() && destination_after_link.IsNotFound()) {
       return common::Status::OK();
     }
-    return destination_after_link;
+    if (destination_before_link.IsNotFound() && destination_after_link.ok()) {
+      // The destination was absent before this attempt and appeared while the
+      // source was being retired: this invocation published the snapshot.
+      return common::Status::OK();
+    }
+    return common::Status::Corruption("source disappeared with a pre-existing backup destination: " + destination);
   }
   if (!source_after_link.ok()) return source_after_link;
 
