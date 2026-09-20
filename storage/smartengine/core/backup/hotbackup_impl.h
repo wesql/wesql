@@ -175,6 +175,47 @@ struct WalDirFileChecker
   uint64_t last_wal_file_num_;
 };
 
+// Compare through open handles so unlinking an immutable source does not
+// destroy the evidence needed to validate a concurrently published target.
+inline common::Status VerifyBackupContents(Env *env, SequentialFile *source,
+                                           const std::string &destination)
+{
+  SequentialFile *raw_target = nullptr;
+  common::Status status = env->NewSequentialFile(destination, raw_target, EnvOptions());
+  std::unique_ptr<SequentialFile, memory::ptr_destruct_delete<SequentialFile>> target(raw_target);
+  if (!status.ok()) return status;
+  char source_buffer[8192];
+  char target_buffer[8192];
+  const auto read_chunk = [](SequentialFile *file, char *buffer, size_t *size) {
+    *size = 0;
+    while (*size < 8192) {
+      common::Slice part;
+      common::Status read = file->Read(8192 - *size, &part, buffer + *size);
+      if (!read.ok()) return read;
+      if (part.empty()) break;
+      // Some Env implementations return a slice into their own storage.
+      if (part.data() != buffer + *size) {
+        memmove(buffer + *size, part.data(), part.size());
+      }
+      *size += part.size();
+    }
+    return common::Status::OK();
+  };
+  while (true) {
+    size_t source_size = 0;
+    size_t target_size = 0;
+    status = read_chunk(source, source_buffer, &source_size);
+    if (!status.ok()) return status;
+    status = read_chunk(target.get(), target_buffer, &target_size);
+    if (!status.ok()) return status;
+    if (source_size != target_size ||
+        memcmp(source_buffer, target_buffer, source_size) != 0) {
+      return common::Status::Corruption("new backup destination differs from source: " + destination);
+    }
+    if (source_size < sizeof(source_buffer)) return common::Status::OK();
+  }
+}
+
 // A backup snapshot normally protects immutable files with a hard link.  A
 // restored data directory can live on a filesystem that rejects link(2),
 // however, even though the source and destination are otherwise usable.  The
@@ -193,6 +234,13 @@ inline common::Status LinkFileWithCopyFallback(Env *env,
   if (!destination_before_link.ok() && !destination_before_link.IsNotFound()) {
     return destination_before_link;
   }
+  SequentialFile *raw_pinned_source = nullptr;
+  common::Status source_open = common::Status::NotFound();
+  if (allow_copy) {
+    source_open = env->NewSequentialFile(source, raw_pinned_source, EnvOptions());
+    if (!source_open.ok() && !source_open.IsNotFound()) return source_open;
+  }
+  std::unique_ptr<SequentialFile, memory::ptr_destruct_delete<SequentialFile>> source_handle(raw_pinned_source);
   common::Status link_status = env->LinkFile(source, destination);
   if (link_error != nullptr) *link_error = link_status;
   if (used_copy != nullptr) *used_copy = false;
@@ -202,9 +250,8 @@ inline common::Status LinkFileWithCopyFallback(Env *env,
   // checkpoint can therefore disappear in that window while the snapshot
   // lifecycle advances.  Do not turn that expected race into a hard backup
   // failure; the later manifest/checkpoint validation decides whether the
-  // omitted file is required.  A destination that appeared concurrently is
-  // likewise already usable, even if the source was removed immediately
-  // after the link was published.
+  // omitted file is required.  A concurrently appearing destination must
+  // match the source handle captured before the link call.
   const common::Status source_after_link = env->FileExists(source);
   const common::Status destination_after_link = env->FileExists(destination);
   if (source_after_link.IsNotFound()) {
@@ -213,8 +260,13 @@ inline common::Status LinkFileWithCopyFallback(Env *env,
     }
     if (destination_before_link.IsNotFound() && destination_after_link.ok()) {
       // The destination was absent before this attempt and appeared while the
-      // source was being retired: this invocation published the snapshot.
-      return common::Status::OK();
+      // source was being retired.  Compare it with the source inode that was
+      // opened before LinkFile; a replacement or partial target cannot
+      // masquerade as the publication from this invocation.
+      if (source_handle == nullptr) {
+        return common::Status::Corruption("source disappeared before backup destination could be verified: " + destination);
+      }
+      return VerifyBackupContents(env, source_handle.get(), destination);
     }
     return common::Status::Corruption("source disappeared with a pre-existing backup destination: " + destination);
   }
