@@ -1096,7 +1096,8 @@ ConditionalPutResult S3ObjectStore::put_object_from_file_conditional(
   if (!outcome.IsSuccess()) {
     const Aws::S3::S3Error &err = outcome.GetError();
     const Aws::String message = err.GetMessage();
-    if (message.find("IncompleteBody") != Aws::String::npos) {
+    if (err.GetExceptionName() == "IncompleteBody" ||
+        message.find("IncompleteBody") != Aws::String::npos) {
       long long stream_pos = -1;
       input->clear();
       const std::streampos position = input->tellg();

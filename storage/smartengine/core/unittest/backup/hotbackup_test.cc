@@ -1,4 +1,3 @@
-#include <algorithm>
 /*
  * Portions Copyright (c) 2023, ApeCloud Inc Holding Limited
  * Copyright (c) 2020, Alibaba Group Holding Limited
@@ -15,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <algorithm>
 #include "backup/hotbackup_impl.h"
 #include "util/stack_trace.h"
 #include "storage/extent_meta_manager.h"
@@ -64,14 +64,13 @@ public:
 
 static void WriteClosedFile(Env *env, const std::string &path, const std::string &contents)
 {
-  WritableFile *file = nullptr;
-  ASSERT_OK(env->NewWritableFile(path, file, EnvOptions()));
+  WritableFile *raw_file = nullptr;
+  ASSERT_OK(env->NewWritableFile(path, raw_file, EnvOptions()));
+  std::unique_ptr<WritableFile, memory::ptr_destruct_delete<WritableFile>> file(raw_file);
   ASSERT_OK(file->Append(Slice(contents)));
   ASSERT_OK(file->Flush());
   ASSERT_OK(file->Sync());
   ASSERT_OK(file->Close());
-  // WritableFile implementations may flush again from their destructor; the
-  // test intentionally leaves this already-closed object owned by the process.
 }
 
 class LinkFailOnceEnv : public EnvWrapper
@@ -416,6 +415,162 @@ TEST(HotbackupLinkFallbackTest, CleansPartialCopyAfterAppendFailure)
   ASSERT_OK(env.DeleteDir(root + "/hotbackup_tmp"));
   ASSERT_OK(env.DeleteFile(source));
   ASSERT_OK(env.DeleteDir(root));
+}
+
+class SyncFailTrackingWritableFile : public WritableFile
+{
+public:
+  SyncFailTrackingWritableFile(WritableFile *inner, bool *destroyed_flag)
+      : inner_(inner), destroyed_flag_(destroyed_flag) {}
+  ~SyncFailTrackingWritableFile() override
+  {
+    if (inner_ != nullptr) memory::ptr_destruct_delete<WritableFile>()(inner_);
+    if (destroyed_flag_ != nullptr) *destroyed_flag_ = true;
+  }
+  common::Status Append(const Slice &data) override { return inner_->Append(data); }
+  common::Status Close() override { return inner_->Close(); }
+  common::Status Flush() override { return inner_->Flush(); }
+  common::Status Sync() override { return common::Status::IOError("injected sync failure"); }
+
+private:
+  WritableFile *inner_;
+  bool *destroyed_flag_;
+};
+
+class SyncFailTrackingEnv : public EnvWrapper
+{
+public:
+  explicit SyncFailTrackingEnv(Env *base) : EnvWrapper(base) {}
+  common::Status LinkFile(const std::string &, const std::string &) override
+  {
+    return common::Status::IOError("injected link failure");
+  }
+  common::Status NewWritableFile(const std::string &name,
+                                 WritableFile *&result,
+                                 const EnvOptions &options) override
+  {
+    common::Status status = target()->NewWritableFile(name, result, options);
+    if (status.ok() && name.find(".copying-") != std::string::npos) {
+      result = MOD_NEW_OBJECT(memory::ModId::kDefaultMod,
+                              SyncFailTrackingWritableFile,
+                              result,
+                              &temp_file_destroyed_);
+    }
+    return status;
+  }
+  common::Status DeleteFile(const std::string &name) override
+  {
+    if (name.find(".copying-") != std::string::npos) {
+      deleted_after_destroy_ = temp_file_destroyed_;
+    }
+    return target()->DeleteFile(name);
+  }
+
+  bool temp_file_destroyed() const { return temp_file_destroyed_; }
+  bool deleted_after_destroy() const { return deleted_after_destroy_; }
+
+private:
+  bool temp_file_destroyed_ = false;
+  bool deleted_after_destroy_ = false;
+};
+
+TEST(HotbackupLinkFallbackTest, ClosesTemporaryFileOnSyncFailure)
+{
+  SyncFailTrackingEnv env(Env::Default());
+  const std::string root = test::TmpDir() + "/hotbackup_link_sync_fail_test";
+  const std::string source = root + "/129.manifest";
+  const std::string destination = root + "/hotbackup_tmp/129.manifest";
+  test::remove_dir(root.c_str());
+  ASSERT_OK(env.CreateDirIfMissing(root + "/hotbackup_tmp"));
+  WriteClosedFile(&env, source, "manifest-record");
+
+  ASSERT_TRUE(!LinkFileWithCopyFallback(&env, source, destination, true).ok());
+  ASSERT_TRUE(env.temp_file_destroyed());
+  ASSERT_TRUE(env.deleted_after_destroy());
+  ASSERT_TRUE(!env.FileExists(destination).ok());
+  std::vector<std::string> leftovers;
+  ASSERT_OK(env.GetChildren(root + "/hotbackup_tmp", &leftovers));
+  leftovers.erase(std::remove(leftovers.begin(), leftovers.end(), "."), leftovers.end());
+  leftovers.erase(std::remove(leftovers.begin(), leftovers.end(), ".."), leftovers.end());
+  ASSERT_TRUE(leftovers.empty());
+
+  ASSERT_OK(env.DeleteDir(root + "/hotbackup_tmp"));
+  ASSERT_OK(env.DeleteFile(source));
+  ASSERT_OK(env.DeleteDir(root));
+}
+
+TEST(HotbackupLinkFallbackTest, StreamingCheckHandlesMultiChunkExistingDestination)
+{
+  const std::string root = test::TmpDir() + "/hotbackup_link_streaming_check_test";
+  const std::string source = root + "/129.manifest";
+  const std::string destination = root + "/hotbackup_tmp/129.manifest";
+  test::remove_dir(root.c_str());
+  LinkFailOnceEnv env(Env::Default());
+  ASSERT_OK(env.CreateDirIfMissing(root + "/hotbackup_tmp"));
+  const std::string payload(24 * 1024 + 17, 'm');
+  WriteClosedFile(&env, source, payload);
+  WriteClosedFile(&env, destination, payload);
+  ASSERT_OK(LinkFileWithCopyFallback(&env, source, destination, true));
+
+  std::string mismatch = payload;
+  mismatch.back() = 'x';
+  WriteClosedFile(&env, destination, mismatch);
+  LinkFailOnceEnv env_mismatch(Env::Default());
+  ASSERT_TRUE(LinkFileWithCopyFallback(&env_mismatch, source, destination, true).IsCorruption());
+
+  ASSERT_OK(env.DeleteFile(destination));
+  ASSERT_OK(env.DeleteDir(root + "/hotbackup_tmp"));
+  ASSERT_OK(env.DeleteFile(source));
+  ASSERT_OK(env.DeleteDir(root));
+}
+
+TEST_F(HotbackupTest, LinkDirFilesKeepsDataFileLinkOnly)
+{
+  BackupSnapshotImpl *backup_snapshot = BackupSnapshotImpl::get_instance();
+  BackupSnapshotId backup_id = 0;
+  db::BinlogPosition binlog_pos;
+
+  ASSERT_OK(Put("k1", "v1"));
+  ASSERT_OK(Flush());
+
+  ASSERT_EQ(Status::kOk, backup_snapshot->lock_instance());
+  ASSERT_EQ(Status::kOk, backup_snapshot->do_checkpoint(db_));
+
+  // Simulate normal-file mode where do_checkpoint() already linked a kDataFile
+  // (*.sst) and concurrent writes mutated the live extent file before
+  // accquire_backup_snapshot() scans the directory again via DataDirFileChecker.
+  const std::string src_sst = db_->GetName() + "/999999.sst";
+  const std::string dst_sst = backup_tmp_dir_path_ + "/999999.sst";
+  WriteClosedFile(db_->GetEnv(), src_sst, "live-mutable-extent-v2");
+  WriteClosedFile(db_->GetEnv(), dst_sst, "linked-extent-v1");
+
+  ASSERT_EQ(Status::kOk, backup_snapshot->accquire_backup_snapshot(db_, &backup_id, binlog_pos));
+
+  // Existing kDataFile destination must be skipped without raising Corruption
+  // or overwriting the linked target.
+  std::string dest_contents;
+  ASSERT_OK(ReadFileToString(db_->GetEnv(), dst_sst, &dest_contents));
+  ASSERT_EQ("linked-extent-v1", dest_contents);
+
+  ASSERT_OK(db_->GetEnv()->DeleteFile(src_sst));
+  ASSERT_EQ(Status::kOk, backup_snapshot->release_current_backup_snapshot(db_));
+  backup_snapshot->unlock_instance();
+
+  // For link-only files (allow_copy=false), a LinkFile failure must not copy.
+  const std::string root = test::TmpDir() + "/hotbackup_datafile_link_only_test";
+  test::remove_dir(root.c_str());
+  LinkFailOnceEnv link_fail_env(Env::Default());
+  ASSERT_OK(link_fail_env.CreateDirIfMissing(root + "/hotbackup_tmp"));
+  WriteClosedFile(&link_fail_env, root + "/000002.sst", "extent-data");
+  ASSERT_TRUE(!LinkFileWithCopyFallback(&link_fail_env,
+                                        root + "/000002.sst",
+                                        root + "/hotbackup_tmp/000002.sst",
+                                        false).ok());
+  ASSERT_TRUE(link_fail_env.FileExists(root + "/hotbackup_tmp/000002.sst").IsNotFound());
+  test::remove_dir(root.c_str());
+
+  Close();
+  DestroyDB(backup_tmp_dir_path_, last_options_);
 }
 
 struct RestFileChecker
