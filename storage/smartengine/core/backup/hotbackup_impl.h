@@ -18,6 +18,7 @@
 #include "backup/hotbackup.h"
 #include "db/db.h"
 #include "logger/log_module.h"
+#include "util/file_util.h"
 #include "util/file_name.h"
 
 namespace smartengine
@@ -174,6 +175,174 @@ struct WalDirFileChecker
   uint64_t last_wal_file_num_;
 };
 
+// Compare through open handles so unlinking an immutable source does not
+// destroy the evidence needed to validate a concurrently published target.
+inline common::Status VerifyBackupContents(Env *env, SequentialFile *source,
+                                           const std::string &destination)
+{
+  SequentialFile *raw_target = nullptr;
+  common::Status status = env->NewSequentialFile(destination, raw_target, EnvOptions());
+  std::unique_ptr<SequentialFile, memory::ptr_destruct_delete<SequentialFile>> target(raw_target);
+  if (!status.ok()) return status;
+  char source_buffer[8192];
+  char target_buffer[8192];
+  const auto read_chunk = [](SequentialFile *file, char *buffer, size_t *size) {
+    *size = 0;
+    while (*size < 8192) {
+      common::Slice part;
+      common::Status read = file->Read(8192 - *size, &part, buffer + *size);
+      if (!read.ok()) return read;
+      if (part.empty()) break;
+      // Some Env implementations return a slice into their own storage.
+      if (part.data() != buffer + *size) {
+        memmove(buffer + *size, part.data(), part.size());
+      }
+      *size += part.size();
+    }
+    return common::Status::OK();
+  };
+  while (true) {
+    size_t source_size = 0;
+    size_t target_size = 0;
+    status = read_chunk(source, source_buffer, &source_size);
+    if (!status.ok()) return status;
+    status = read_chunk(target.get(), target_buffer, &target_size);
+    if (!status.ok()) return status;
+    if (source_size != target_size ||
+        memcmp(source_buffer, target_buffer, source_size) != 0) {
+      return common::Status::Corruption("new backup destination differs from source: " + destination);
+    }
+    if (source_size < sizeof(source_buffer)) return common::Status::OK();
+  }
+}
+
+// A backup snapshot normally protects immutable files with a hard link.  A
+// restored data directory can live on a filesystem that rejects link(2),
+// however, even though the source and destination are otherwise usable.  The
+// manifest/checkpoint/WAL files selected by DataDirFileChecker and
+// WalDirFileChecker are immutable at this point, so a complete copy is a safe
+// fallback when linking them fails.  CURRENT (mutable) and kDataFile (*.sst,
+// mutable extent containers in normal-file mode that may already be linked by
+// do_checkpoint()) are deliberately excluded by the caller and remain link-only.
+inline common::Status LinkFileWithCopyFallback(Env *env,
+                                               const std::string &source,
+                                               const std::string &destination,
+                                               const bool allow_copy,
+                                               common::Status *link_error = nullptr,
+                                               bool *used_copy = nullptr)
+{
+  const common::Status destination_before_link = env->FileExists(destination);
+  if (!destination_before_link.ok() && !destination_before_link.IsNotFound()) {
+    return destination_before_link;
+  }
+  SequentialFile *raw_pinned_source = nullptr;
+  common::Status source_open = common::Status::NotFound();
+  if (allow_copy) {
+    source_open = env->NewSequentialFile(source, raw_pinned_source, EnvOptions());
+    if (!source_open.ok() && !source_open.IsNotFound()) return source_open;
+  }
+  std::unique_ptr<SequentialFile, memory::ptr_destruct_delete<SequentialFile>> source_handle(raw_pinned_source);
+  common::Status link_status = env->LinkFile(source, destination);
+  if (link_error != nullptr) *link_error = link_status;
+  if (used_copy != nullptr) *used_copy = false;
+  if (link_status.ok() || !allow_copy) return link_status;
+
+  // LinkFile() is issued after a separate FileExists() check.  A manifest or
+  // checkpoint can therefore disappear in that window while the snapshot
+  // lifecycle advances.  Do not turn that expected race into a hard backup
+  // failure; the later manifest/checkpoint validation decides whether the
+  // omitted file is required.  A concurrently appearing destination must
+  // match the source handle captured before the link call.
+  const common::Status source_after_link = env->FileExists(source);
+  const common::Status destination_after_link = env->FileExists(destination);
+  if (source_after_link.IsNotFound()) {
+    if (destination_before_link.IsNotFound() && destination_after_link.IsNotFound()) {
+      return common::Status::OK();
+    }
+    if (destination_before_link.IsNotFound() && destination_after_link.ok()) {
+      // The destination was absent before this attempt and appeared while the
+      // source was being retired.  Compare it with the source inode that was
+      // opened before LinkFile; a replacement or partial target cannot
+      // masquerade as the publication from this invocation.
+      if (source_handle == nullptr) {
+        return common::Status::Corruption("source disappeared before backup destination could be verified: " + destination);
+      }
+      return VerifyBackupContents(env, source_handle.get(), destination);
+    }
+    return common::Status::Corruption("source disappeared with a pre-existing backup destination: " + destination);
+  }
+  if (!source_after_link.ok()) return source_after_link;
+
+  // A destination left by a previous attempt is usable only when it is an
+  // exact byte-for-byte copy of the immutable source.  Never accept existence
+  // alone: a same-sized partial or stale file is not a valid backup.  Compare
+  // through streaming chunk reads to avoid loading whole files into memory.
+  if (destination_after_link.ok()) {
+    if (source_handle != nullptr) {
+      return VerifyBackupContents(env, source_handle.get(), destination);
+    }
+    SequentialFile *raw_reopened = nullptr;
+    common::Status reopen = env->NewSequentialFile(source, raw_reopened, EnvOptions());
+    if (!reopen.ok()) return reopen;
+    std::unique_ptr<SequentialFile, memory::ptr_destruct_delete<SequentialFile>> reopened(raw_reopened);
+    return VerifyBackupContents(env, reopened.get(), destination);
+  }
+  if (!destination_after_link.IsNotFound()) return destination_after_link;
+
+  uint64_t file_size = 0;
+  common::Status size_status = env->GetFileSize(source, &file_size);
+  if (!size_status.ok()) return size_status;
+
+  // Write away from the final name.  A failed append/sync/close is cleaned up,
+  // leaving no half-file at the backup path; publish only after all checks pass.
+  const std::string temporary = destination + ".copying-" + env->GenerateUniqueId();
+  SequentialFile *raw_source = nullptr;
+  WritableFile *raw_destination = nullptr;
+  common::Status status = env->NewSequentialFile(source, raw_source, EnvOptions());
+  if (!status.ok()) return status;
+  std::unique_ptr<SequentialFile, memory::ptr_destruct_delete<SequentialFile>> source_file(raw_source);
+  status = env->NewWritableFile(temporary, raw_destination, EnvOptions());
+  if (!status.ok()) return status;
+  std::unique_ptr<WritableFile, memory::ptr_destruct_delete<WritableFile>> destination_file(raw_destination);
+  char buffer[64 * 1024];
+  uint64_t copied = 0;
+  while (copied < file_size) {
+    const size_t requested = static_cast<size_t>(std::min<uint64_t>(sizeof(buffer), file_size - copied));
+    common::Slice chunk;
+    status = source_file->Read(requested, &chunk, buffer);
+    if (!status.ok() || chunk.size() != requested) {
+      if (status.ok()) status = common::Status::Corruption("source changed while copying: " + source);
+      destination_file.reset();
+      env->DeleteFile(temporary);
+      return status;
+    }
+    status = destination_file->Append(chunk);
+    if (!status.ok()) {
+      destination_file.reset();
+      env->DeleteFile(temporary);
+      return status;
+    }
+    copied += chunk.size();
+  }
+  status = destination_file->Flush();
+  if (status.ok()) status = destination_file->Sync();
+  if (status.ok()) status = destination_file->Close();
+  destination_file.reset();
+  if (!status.ok()) {
+    env->DeleteFile(temporary);
+    return status;
+  }
+  uint64_t copied_size = 0;
+  status = env->GetFileSize(temporary, &copied_size);
+  if (status.ok() && copied_size != file_size) {
+    status = common::Status::Corruption("copied backup size mismatch: " + temporary);
+  }
+  if (status.ok()) status = env->RenameFile(temporary, destination);
+  if (!status.ok()) env->DeleteFile(temporary);
+  if (status.ok() && used_copy != nullptr) *used_copy = true;
+  return status;
+}
+
 template <typename CurrentFileChecker, typename DataFileChecker, typename WalFileChecker>
 int BackupSnapshotImpl::link_files(db::DB *db,
                                    CurrentFileChecker *current_file_checker,
@@ -225,10 +394,15 @@ int BackupSnapshotImpl::link_dir_files(db::DB *db, const std::string &dir_path,
           file_checker->operator()(type, file_num)) {
         std::string file_path = dir_path + "/" + files[i];
         std::string link_file_path = backup_tmp_dir_path_ + "/" + files[i];
-        if (SUCCED(db->GetEnv()->FileExists(link_file_path).code())) {
-          // skip existing file
-          SE_LOG(DEBUG, "File already exist", K(ret), K(file_path), K(link_file_path));
-        } else if (ret != common::Status::kNotFound) {
+        common::Status destination_status = db->GetEnv()->FileExists(link_file_path);
+        const bool link_only = (type == util::kCurrentFile || type == util::kDataFile);
+        if (destination_status.ok() && link_only) {
+          // CURRENT is mutable and kDataFile (*.sst) extent containers may
+          // already be hard-linked by do_checkpoint(); both remain link-only
+          // and skip when already present.
+          SE_LOG(DEBUG, "Link-only backup file already exists", K(file_path), K(link_file_path));
+        } else if (!destination_status.ok() && destination_status.code() != common::Status::kNotFound) {
+          ret = destination_status.code();
           SE_LOG(WARN, "IO error when checking file", K(ret), K(link_file_path));
         } else if (FAILED(db->GetEnv()->FileExists(file_path).code())) {
           if (ret == common::Status::kNotFound) {
@@ -237,10 +411,35 @@ int BackupSnapshotImpl::link_dir_files(db::DB *db, const std::string &dir_path,
           } else {
             SE_LOG(WARN, "IO error when checking file", K(ret), K(file_path));
           }
-        } else if (FAILED(db->GetEnv()->LinkFile(file_path, link_file_path).code())) {
-          SE_LOG(WARN, "Failed to link file", K(ret), K(file_path), K(link_file_path));
         } else {
-          SE_LOG(INFO, "Success to link file", K(ret), K(file_path), K(link_file_path));
+          const bool allow_copy = !link_only;
+          common::Status link_error;
+          bool used_copy = false;
+          common::Status link_status = LinkFileWithCopyFallback(db->GetEnv(),
+                                                                file_path,
+                                                                link_file_path,
+                                                                allow_copy,
+                                                                &link_error,
+                                                                &used_copy);
+          ret = link_status.code();
+          if (FAILED(ret)) {
+            SE_LOG(WARN,
+                   "Failed to link/copy file",
+                   K(ret),
+                   "status",
+                   link_status.ToString(),
+                   K(file_path),
+                   K(link_file_path));
+          } else if (used_copy) {
+            SE_LOG(WARN,
+                   "LinkFile failed; copied immutable backup file",
+                   "link_status",
+                   link_error.ToString(),
+                   K(file_path),
+                   K(link_file_path));
+          } else {
+            SE_LOG(INFO, "Success to link file", K(ret), K(file_path), K(link_file_path));
+          }
         }
       }
     }
