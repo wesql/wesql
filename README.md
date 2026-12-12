@@ -15,7 +15,7 @@ WeSQL maintains two long-lived MySQL overlay branches in this repository:
   binlog archive recovery, and opt-in synchronous remote commit
   (`binlog_archive_remote_commit=ON`, default `OFF`).
 - **`8.0` (maintenance line — MySQL 8.0.46):** verified at
-  [`3e29b88506915623d1327bf5b89e5a6380a08b8d`](https://github.com/wesql/wesql/commit/3e29b88506915623d1327bf5b89e5a6380a08b8d)
+  [`3e29b88506974146f5ff1e6ed820ed794214e5ae`](https://github.com/wesql/wesql/commit/3e29b88506974146f5ff1e6ed820ed794214e5ae)
   (MySQL `mysql-8.0.46`, commit `0a7df2e4693d8f10901a26034ae6257699356e30`).
   Includes SmartEngine CREATE/ALTER compatibility and single-server
   asynchronous object-store archive/snapshot recovery.
@@ -58,7 +58,7 @@ cmake --install build
 ```
 
 > **Building the `8.0` line (MySQL 8.0.46):** clone `mysql-8.0.46`, check out
-> `wesql/wesql` branch `8.0` at `3e29b88506915623d1327bf5b89e5a6380a08b8d`,
+> `wesql/wesql` branch `8.0` at `3e29b88506974146f5ff1e6ed820ed794214e5ae`,
 > apply `patches/mysql-server-8.0.46.patch`, and pass `-DDOWNLOAD_BOOST=1` and
 > `-DWITH_BOOST="$PWD/boost"` to `cmake`.
 
